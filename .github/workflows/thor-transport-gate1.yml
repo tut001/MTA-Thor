@@ -1,0 +1,105 @@
+name: Thor Transport Gate 1
+
+on:
+  push:
+    branches:
+      - thor/1.6.0
+    paths:
+      - '.github/workflows/thor-transport-gate1.yml'
+      - 'tools/thor-gate1/**'
+
+permissions:
+  contents: read
+
+jobs:
+  win32:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: tools/thor-gate1
+    env:
+      GOOS: windows
+      GOARCH: '386'
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+      GOPROXY: https://proxy.golang.org
+      GOSUMDB: sum.golang.org
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Compile the standalone Win32 executables
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          go mod init example.invalid/mta-thor/gate1
+          go get github.com/quic-go/quic-go@v0.66.0
+          go mod verify
+
+          New-Item -ItemType Directory -Path dist | Out-Null
+          foreach ($role in 'client', 'server') {
+            $exe = "dist/thor-$role.exe"
+            go build -mod=readonly -trimpath -ldflags "-X main.role=$role" -o $exe .
+            $metadata = (go version -m $exe) -join "`n"
+            if ($metadata -notmatch 'GOARCH=386' -or $metadata -notmatch 'GOOS=windows') {
+              throw "Expected a Windows x86 executable: $exe"
+            }
+          }
+
+          $licenseDir = New-Item -ItemType Directory -Path dist/licenses
+          $goRoot = go env GOROOT
+          Copy-Item -LiteralPath (Join-Path $goRoot 'LICENSE') -Destination (Join-Path $licenseDir.FullName 'go-LICENSE')
+          $modules = go list -deps -f '{{with .Module}}{{.Path}}|{{.Dir}}{{end}}' . |
+              Where-Object { $_ -and $_ -notlike 'example.invalid/*' } |
+              Sort-Object -Unique
+          foreach ($module in $modules) {
+            $name, $directory = $module -split '\|', 2
+            foreach ($file in (Get-ChildItem -LiteralPath $directory -File)) {
+              if ($file.Name -match '^(LICENSE|COPYING|NOTICE|PATENTS)') {
+                $destination = ($name -replace '[^a-zA-Z0-9._-]', '_') + '-' + $file.Name
+                Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $licenseDir.FullName $destination)
+              }
+            }
+          }
+
+      - name: Run two-process Win32 transport tests
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          & .\dist\thor-server.exe certs test-credentials
+          $server = Start-Process -FilePath .\dist\thor-server.exe `
+              -ArgumentList @('serve', 'test-credentials') `
+              -RedirectStandardOutput server.stdout -RedirectStandardError server.stderr `
+              -NoNewWindow -PassThru
+          try {
+            $address = ''
+            for ($attempt = 0; $attempt -lt 100; $attempt++) {
+              if ($server.HasExited) { throw "Thor server exited with $($server.ExitCode)." }
+              $address = Get-Content -LiteralPath server.stdout -TotalCount 1
+              if ($address -match '^127\.0\.0\.1:[1-9][0-9]*$') { break }
+              Start-Sleep -Milliseconds 100
+            }
+            if ($address -notmatch '^127\.0\.0\.1:[1-9][0-9]*$') {
+              throw 'Thor server did not announce a loopback endpoint.'
+            }
+            & .\dist\thor-client.exe test test-credentials $address
+          }
+          finally {
+            if (!$server.HasExited) { Stop-Process -InputObject $server }
+            $server.WaitForExit()
+            Get-Content -LiteralPath server.stderr
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Thor-Transport-Gate1-win32
+          path: tools/thor-gate1/dist/
+          if-no-files-found: error
