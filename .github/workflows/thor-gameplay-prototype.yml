@@ -1,0 +1,361 @@
+name: Thor Gameplay Prototype
+
+on:
+  push:
+    branches:
+      - thor/1.6.0
+    paths:
+      - '.github/workflows/thor-gameplay-prototype.yml'
+      - 'tools/thor-gameplay/**'
+
+permissions:
+  contents: read
+
+jobs:
+  win32:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: tools/thor-gameplay
+    env:
+      GOOS: windows
+      GOARCH: '386'
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+      GOPROXY: https://proxy.golang.org
+      GOSUMDB: sum.golang.org
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/thor-gameplay
+          persist-credentials: false
+
+      - name: Fetch verified startup and open Lua sources
+        uses: actions/checkout@v4
+        with:
+          ref: 780437dcf8d543afa33de5f1652c4f832483e49d
+          path: startup-reference
+          sparse-checkout: |
+            tools/thor-game-startup
+            tools/thor-gate1
+            vendor/lua/src
+          persist-credentials: false
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Build launcher and test the startup codec
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $reference = Join-Path $env:GITHUB_WORKSPACE 'startup-reference'
+
+          $gate1 = Get-Content -LiteralPath (Join-Path $reference 'tools/thor-gate1/main.go') -Raw
+          $entry = '(?m)^func main\(\) \{'
+          if ([regex]::Matches($gate1, $entry).Count -ne 1) {
+            throw 'Unexpected Gate 1 entry point.'
+          }
+          Set-Content -LiteralPath gate1.go -Value ($gate1 -replace $entry, 'func gate1Main() {') -Encoding utf8 -NoNewline
+
+          $startup = Get-Content -LiteralPath (Join-Path $reference 'tools/thor-game-startup/main.go') -Raw
+          $prefix = '(?m)^[ \t]*prefix := .* \+ nonce\r?$'
+          $roundTrip = 'thorRoundTrip(nonce);'
+          if ([regex]::Matches($startup, $prefix).Count -ne 1 -or
+              [regex]::Matches($startup, [regex]::Escape($roundTrip)).Count -ne 1) {
+            throw 'The verified startup source no longer matches the expected integration points.'
+          }
+
+          $anchor = [regex]::Match($startup, $prefix).Value
+          $mailbox = @'
+              mailbox, closeMailbox, err := openGameMailbox(prefix)
+              if err != nil {
+                  return fmt.Errorf("create game packet mailbox: %w", err)
+              }
+              defer closeMailbox()
+          '@
+          $startup = $startup.Replace($anchor, $anchor + "`n" + $mailbox)
+          $startup = $startup.Replace($roundTrip, 'thorGameDispatch(nonce, mailbox, uint32(cmd.Process.Pid), done);')
+          Set-Content -LiteralPath main.go -Value $startup -Encoding utf8 -NoNewline
+
+          @'
+          package main
+
+          import (
+              "bytes"
+              "testing"
+          )
+
+          func TestStartupCodec(t *testing.T) {
+              want := sample{kind: sampleRequest, pid: 0x01020304, tick: 0x5678}
+              wire := encodeSample(want)
+              if !bytes.Equal(wire, []byte{0x21, 1, 2, 3, 4, 0x56, 0x78}) {
+                  t.Fatalf("unexpected wire encoding: %x", wire)
+              }
+              if got, err := decodeSample(wire, sampleRequest, want.pid); err != nil || got != want {
+                  t.Fatalf("round trip: %+v, %v", got, err)
+              }
+
+              wrongVersion := bytes.Clone(wire)
+              wrongVersion[0] = 0x22
+              for _, invalid := range [][]byte{wire[:6], append(bytes.Clone(wire), 0), wrongVersion} {
+                  if _, err := decodeSample(invalid, sampleRequest, want.pid); err == nil {
+                      t.Fatalf("accepted malformed packet: %x", invalid)
+                  }
+              }
+              if _, err := decodeSample(wire, sampleAck, want.pid); err == nil {
+                  t.Fatal("accepted the wrong packet type")
+              }
+              if _, err := decodeSample(wire, sampleRequest, want.pid+1); err == nil {
+                  t.Fatal("accepted another process's packet")
+              }
+          }
+          '@ | Set-Content -LiteralPath dispatch_test.go -Encoding utf8
+
+          go mod init example.invalid/mta-thor/gameplay-prototype
+          go get github.com/quic-go/quic-go@v0.66.0
+          go mod verify
+          go test -mod=readonly -vet=off -v .
+          New-Item -ItemType Directory -Path dist/licenses -Force | Out-Null
+          go build -mod=readonly -trimpath -o dist/thor-startup.exe main.go gate1.go dispatch.go
+
+          $metadata = (go version -m dist/thor-startup.exe) -join "`n"
+          if ($metadata -notmatch 'GOOS=windows' -or $metadata -notmatch 'GOARCH=386') {
+            throw 'Expected a Windows x86 launcher.'
+          }
+
+          $goRoot = go env GOROOT
+          Copy-Item -LiteralPath (Join-Path $goRoot 'LICENSE') -Destination dist/licenses/go-LICENSE
+          Copy-Item -LiteralPath (Join-Path $reference 'vendor/lua/src/lua.h') -Destination dist/licenses/lua-copyright.h
+          $modules = go list -deps -f '{{with .Module}}{{.Path}}|{{.Dir}}{{end}}' main.go gate1.go dispatch.go |
+              Where-Object { $_ -and $_ -notlike 'example.invalid/*' } |
+              Sort-Object -Unique
+          foreach ($module in $modules) {
+            $name, $directory = $module -split '\|', 2
+            foreach ($file in (Get-ChildItem -LiteralPath $directory -File)) {
+              if ($file.Name -match '^(LICENSE|COPYING|NOTICE|PATENTS)') {
+                $destination = ($name -replace '[^a-zA-Z0-9._-]', '_') + '-' + $file.Name
+                Copy-Item -LiteralPath $file.FullName -Destination (Join-Path 'dist/licenses' $destination)
+              }
+            }
+          }
+
+      - name: Build native Win32 Lua bridge and fixture
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -version '[17.0,18.0)' `
+              -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio 2022 x86 tools are required.' }
+          & (Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1') -Arch x86 -HostArch amd64 -SkipAutomaticLocation
+
+          @'
+          #include <windows.h>
+          #include <mmsystem.h>
+          #include "lua.h"
+          #include "lauxlib.h"
+
+          typedef struct GameMailbox
+          {
+              volatile LONG state;
+              BYTE data[7];
+          } GameMailbox;
+
+          static HANDLE readyEvent;
+          static HANDLE ackEvent;
+          static GameMailbox* mailbox;
+          static volatile LONG workerStarted;
+
+          static void StageName(wchar_t* out, const wchar_t* prefix, const wchar_t* suffix)
+          {
+              lstrcpyW(out, prefix);
+              lstrcatW(out, suffix);
+          }
+
+          static DWORD WINAPI PublishLuaSample(LPVOID unused)
+          {
+              static const char chunk[] =
+                  "local pid, tick = ...\n"
+                  "if pid <= 0 or tick < 0 then return -1 end\n"
+                  "return tick % 65536\n";
+              const DWORD pid = GetCurrentProcessId();
+              lua_State* vm = luaL_newstate();
+              lua_Number value;
+              unsigned int tick;
+              (void)unused;
+
+              if (!vm)
+              {
+                  InterlockedExchange(&mailbox->state, 2);
+                  return 0;
+              }
+
+              if (luaL_loadbuffer(vm, chunk, sizeof(chunk) - 1, "thor:startup") != 0)
+              {
+                  lua_close(vm);
+                  InterlockedExchange(&mailbox->state, 4);
+                  return 0;
+              }
+
+              lua_pushnumber(vm, (lua_Number)pid);
+              lua_pushnumber(vm, (lua_Number)timeGetTime());
+              if (lua_pcall(vm, 2, 1, 0) != 0 || lua_type(vm, -1) != LUA_TNUMBER)
+              {
+                  lua_close(vm);
+                  InterlockedExchange(&mailbox->state, 4);
+                  return 0;
+              }
+
+              value = lua_tonumber(vm, -1);
+              lua_close(vm);
+              if (!(value >= 0 && value <= 65535) || value != (unsigned int)value)
+              {
+                  InterlockedExchange(&mailbox->state, 4);
+                  return 0;
+              }
+              tick = (unsigned int)value;
+
+              mailbox->data[0] = 0x21; /* request kind 1, version 1 */
+              mailbox->data[1] = (BYTE)(pid >> 24);
+              mailbox->data[2] = (BYTE)(pid >> 16);
+              mailbox->data[3] = (BYTE)(pid >> 8);
+              mailbox->data[4] = (BYTE)pid;
+              mailbox->data[5] = (BYTE)(tick >> 8);
+              mailbox->data[6] = (BYTE)tick;
+              InterlockedExchange(&mailbox->state, 1);
+              return 0;
+          }
+
+          BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved)
+          {
+              (void)instance;
+              if (reason == DLL_PROCESS_ATTACH)
+              {
+                  wchar_t prefix[96];
+                  wchar_t name[128];
+                  DWORD length = GetEnvironmentVariableW(L"THOR_BOOTSTRAP_EVENT", prefix, ARRAYSIZE(prefix));
+                  HANDLE mapping;
+                  HANDLE mapped;
+                  BOOL attached;
+
+                  if (!length || length >= ARRAYSIZE(prefix))
+                      return FALSE;
+
+                  StageName(name, prefix, L".Packet");
+                  mapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, name);
+                  if (!mapping)
+                      return FALSE;
+                  mailbox = (GameMailbox*)MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(GameMailbox));
+                  CloseHandle(mapping);
+                  if (!mailbox)
+                      return FALSE;
+
+                  StageName(name, prefix, L".Ready");
+                  readyEvent = OpenEventW(SYNCHRONIZE, FALSE, name);
+                  StageName(name, prefix, L".Ack");
+                  ackEvent = OpenEventW(EVENT_MODIFY_STATE, FALSE, name);
+                  StageName(name, prefix, L".Mapped");
+                  mapped = OpenEventW(EVENT_MODIFY_STATE, FALSE, name);
+
+                  attached = mapped && readyEvent && ackEvent && SetEvent(mapped);
+                  if (mapped)
+                      CloseHandle(mapped);
+                  return attached;
+              }
+              if (reason == DLL_PROCESS_DETACH && !reserved)
+              {
+                  if (readyEvent)
+                      CloseHandle(readyEvent);
+                  if (ackEvent)
+                      CloseHandle(ackEvent);
+                  if (mailbox)
+                      UnmapViewOfFile(mailbox);
+              }
+              return TRUE;
+          }
+
+          DWORD WINAPI ThorClock(void)
+          {
+              if (InterlockedCompareExchange(&workerStarted, 1, 0) == 0)
+              {
+                  HANDLE thread = CreateThread(NULL, 0, PublishLuaSample, NULL, 0, NULL);
+                  if (thread)
+                      CloseHandle(thread);
+                  else
+                      InterlockedExchange(&mailbox->state, 3);
+              }
+              if (WaitForSingleObject(readyEvent, 0) == WAIT_OBJECT_0)
+                  SetEvent(ackEvent);
+              return timeGetTime();
+          }
+          '@ | Set-Content -LiteralPath bridge.c -Encoding ascii
+
+          @'
+          EXPORTS
+              timeBeginPeriod=winmm.timeBeginPeriod
+              timeEndPeriod=winmm.timeEndPeriod
+              timeGetDevCaps=winmm.timeGetDevCaps
+              timeGetTime=_ThorClock@0
+          '@ | Set-Content -LiteralPath thor.def -Encoding ascii
+
+          @'
+          #include <windows.h>
+          #include <mmsystem.h>
+
+          int main(void)
+          {
+              const ULONGLONG until = GetTickCount64() + 12000;
+              volatile DWORD ticks = 0;
+              while (GetTickCount64() < until)
+              {
+                  ticks = timeGetTime();
+                  Sleep(10);
+              }
+              return 0;
+          }
+          '@ | Set-Content -LiteralPath fixture.c -Encoding ascii
+
+          $luaDir = Join-Path $env:GITHUB_WORKSPACE 'startup-reference/vendor/lua/src'
+          $luaFiles = @(
+            'lapi.c', 'lauxlib.c', 'lcode.c', 'ldebug.c', 'ldo.c', 'ldump.c',
+            'lfunc.c', 'lgc.c', 'llex.c', 'lmem.c', 'lobject.c', 'lopcodes.c',
+            'lparser.c', 'lstate.c', 'lstring.c', 'ltable.c', 'ltm.c',
+            'lundump.c', 'lvm.c', 'lzio.c'
+          ) | ForEach-Object { Join-Path $luaDir $_ }
+
+          New-Item -ItemType Directory -Path fixture | Out-Null
+          cl.exe /nologo /LD /MT /TC "/I$luaDir" bridge.c @luaFiles winmm.lib `
+              /link /MACHINE:X86 /DEF:thor.def /OUT:dist/thor.dll /IMPLIB:thor.lib
+          cl.exe /nologo /MT /TC fixture.c winmm.lib /link /MACHINE:X86 /OUT:fixture/fixture.exe
+
+      - name: Verify the native Lua packet and authenticated dispatch
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $original = (Get-FileHash -LiteralPath 'fixture/fixture.exe' -Algorithm SHA256).Hash
+          $output = & ./dist/thor-startup.exe fixture fixture $original
+          $output | Write-Host
+          $log = $output -join "`n"
+          if ($log -notmatch 'Thor packet dispatched: in-game Lua initialized in PID' -or
+              $log -notmatch 'Thor acknowledged authenticated startup') {
+            throw 'The fixture did not complete Lua initialization and Thor dispatch.'
+          }
+
+          $after = (Get-FileHash -LiteralPath 'fixture/fixture.exe' -Algorithm SHA256).Hash
+          if ($original -ne $after -or (Test-Path fixture/thor-gta.exe) -or (Test-Path fixture/thor.dll)) {
+            throw 'The launcher failed to preserve or clean the fixture directory.'
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Thor-Gameplay-Prototype-win32
+          path: tools/thor-gameplay/dist/
+          if-no-files-found: error
