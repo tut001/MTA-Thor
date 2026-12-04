@@ -1,0 +1,284 @@
+name: Thor Gameplay Stability
+
+on:
+  push:
+    branches:
+      - thor/1.6.0
+    paths:
+      - '.github/workflows/thor-gameplay-stability.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  win32:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: gameplay-reference/tools/thor-gameplay
+    env:
+      GOOS: windows
+      GOARCH: '386'
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+      GOPROXY: https://proxy.golang.org
+      GOSUMDB: sum.golang.org
+
+    steps:
+      - name: Fetch the verified gameplay prototype
+        uses: actions/checkout@v4
+        with:
+          ref: 314d7d5d1e759b7ba44a65e1218a6e84d0f6f86c
+          path: gameplay-reference
+          sparse-checkout: |
+            .github/workflows
+            tools/thor-gameplay
+          persist-credentials: false
+
+      - name: Fetch the verified startup and Lua sources
+        uses: actions/checkout@v4
+        with:
+          ref: 780437dcf8d543afa33de5f1652c4f832483e49d
+          path: startup-reference
+          sparse-checkout: |
+            tools/thor-game-startup
+            tools/thor-gate1
+            vendor/lua/src
+          persist-credentials: false
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Prepare the launcher and native bridge corrections
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          @'
+          from pathlib import Path
+          import os
+
+          workspace = Path(os.environ["GITHUB_WORKSPACE"])
+          gameplay = workspace / "gameplay-reference"
+          startup = workspace / "startup-reference"
+          workflow_path = gameplay / ".github/workflows/thor-gameplay-prototype.yml"
+          workflow = workflow_path.read_text(encoding="utf-8").splitlines()
+
+          def replace_once(source, old, new):
+              if source.count(old) != 1:
+                  raise SystemExit(f"Expected one occurrence of {old!r}")
+              return source.replace(old, new, 1)
+
+          def run_block(name):
+              heading = f"      - name: {name}"
+              if workflow.count(heading) != 1:
+                  raise SystemExit(f"Missing unique build step: {name}")
+              start = workflow.index(heading) + 1
+              if workflow[start] != "        run: |":
+                  raise SystemExit(f"Unexpected script header for {name}")
+
+              lines = []
+              for line in workflow[start + 1:]:
+                  if line.startswith("      - "):
+                      break
+                  if line and not line.startswith("          "):
+                      raise SystemExit(f"Unexpected indentation in {name}")
+                  lines.append(line[10:])
+              return "\n".join(lines) + "\n"
+
+          launcher_path = startup / "tools/thor-game-startup/main.go"
+          source = launcher_path.read_text(encoding="utf-8")
+          source = replace_once(
+              source,
+              "func launch(dir, hash string, fixture bool) error {",
+              "func launch(dir, hash string, fixture bool) (launchErr error) {",
+          )
+          source = replace_once(
+              source,
+              "\tdefer func() {\n\t\t_ = cmd.Process.Kill()\n\t\t<-done\n\t}()\n",
+              """\tdefer func() {
+          \t\tif launchErr != nil {
+          \t\t\tselect {
+          \t\t\tcase <-done:
+          \t\t\tdefault:
+          \t\t\t\tfmt.Fprintf(os.Stderr, "Thor startup failed: %v. GTA remains open; close it to finish cleanup.\\n", launchErr)
+          \t\t\t}
+          \t\t}
+          \t\t<-done
+          \t\tif exitErr != nil {
+          \t\t\tvar processError *exec.ExitError
+          \t\t\tif errors.As(exitErr, &processError) {
+          \t\t\t\texitErr = fmt.Errorf("GTA Windows exit status 0x%08X: %w", uint32(processError.ExitCode()), exitErr)
+          \t\t\t}
+          \t\t\tlaunchErr = errors.Join(launchErr, exitErr)
+          \t\t}
+          \t}()
+          """,
+          )
+          source = replace_once(
+              source,
+              '\t\t\t\treturn fmt.Errorf("process exited before %s: %v", stage, exitErr)',
+              """\t\t\t\tfinal, err := windows.WaitForSingleObject(handles[stage], 0)
+          \t\t\t\tif err != nil {
+          \t\t\t\t\treturn fmt.Errorf("check %s after game exit: %w", stage, err)
+          \t\t\t\t}
+          \t\t\t\tif final == windows.WAIT_OBJECT_0 {
+          \t\t\t\t\treturn nil
+          \t\t\t\t}
+          \t\t\t\tif exitErr == nil {
+          \t\t\t\t\treturn fmt.Errorf("GTA closed normally before the %s checkpoint", stage)
+          \t\t\t\t}
+          \t\t\t\treturn fmt.Errorf("GTA exited before the %s checkpoint", stage)""",
+          )
+          source = replace_once(
+              source,
+              """\tfmt.Println("Thor acknowledged authenticated startup from the game's WinMM clock call")
+
+          \t<-done
+          \treturn exitErr""",
+              """\tfmt.Println("Thor acknowledged authenticated startup from the in-game Lua worker")
+
+          \t<-done
+          \tif exitErr == nil {
+          \t\tfmt.Println("GTA exited normally.")
+          \t}
+          \treturn nil""",
+          )
+          launcher_path.write_text(source, encoding="utf-8")
+
+          dispatch_path = Path("dispatch.go")
+          dispatch = dispatch_path.read_text(encoding="utf-8")
+          anchor = '\tfmt.Printf("Thor packet dispatched: in-game Lua initialized in PID %d, tick16=%d\\n", packet.pid, packet.tick)'
+          dispatch = replace_once(
+              dispatch, anchor, "\tatomic.StoreUint32(&mailbox.state, 6)\n" + anchor,
+          )
+          dispatch_path.write_text(dispatch, encoding="utf-8")
+
+          Path("build-launcher.ps1").write_text(
+              run_block("Build launcher and test the startup codec"), encoding="utf-8",
+          )
+
+          native = run_block("Build native Win32 Lua bridge and fixture")
+          native = replace_once(
+              native,
+              "    InterlockedExchange(&mailbox->state, 1);\n    return 0;",
+              """    InterlockedExchange(&mailbox->state, 1);
+
+              /* The launcher signals Ready after validating the Thor reply. */
+              if (WaitForSingleObject(readyEvent, 18000) != WAIT_OBJECT_0 ||
+                  InterlockedCompareExchange(&mailbox->state, 0, 0) != 6)
+              {
+                  OutputDebugStringA("Thor: authenticated dispatch receipt did not reach the Lua worker.");
+                  return 0;
+              }
+              if (!SetEvent(ackEvent))
+                  OutputDebugStringA("Thor: Lua worker could not signal acknowledgment.");
+              return 0;""",
+          )
+          native = replace_once(
+              native,
+              "    if (WaitForSingleObject(readyEvent, 0) == WAIT_OBJECT_0)\n        SetEvent(ackEvent);\n",
+              "",
+          )
+          native = replace_once(
+              native,
+              """    const ULONGLONG until = GetTickCount64() + 12000;
+              volatile DWORD ticks = 0;
+              while (GetTickCount64() < until)
+              {
+                  ticks = timeGetTime();
+                  Sleep(10);
+              }
+              return 0;""",
+              """    wchar_t name[128];
+              wchar_t negative[8];
+              DWORD length;
+              HANDLE ack;
+              DWORD result;
+
+              if (GetEnvironmentVariableW(L"THOR_FIXTURE_NO_CLOCK", negative, ARRAYSIZE(negative)))
+              {
+                  HANDLE marker;
+                  Sleep(12000);
+                  marker = CreateFileW(L"fixture-survived", GENERIC_WRITE, 0, NULL,
+                                       CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+                  if (marker == INVALID_HANDLE_VALUE)
+                      return 3;
+                  CloseHandle(marker);
+                  return 0;
+              }
+
+              length = GetEnvironmentVariableW(L"THOR_BOOTSTRAP_EVENT", name, ARRAYSIZE(name));
+              if (!length || length > ARRAYSIZE(name) - 5)
+                  return 4;
+              lstrcatW(name, L".Ack");
+              ack = OpenEventW(SYNCHRONIZE, FALSE, name);
+              if (!ack)
+                  return 5;
+
+              timeGetTime(); /* The only clock call, before Ready can be signaled. */
+              result = WaitForSingleObject(ack, 20000);
+              CloseHandle(ack);
+              return result == WAIT_OBJECT_0 ? 0 : 6;""",
+          )
+          Path("build-native.ps1").write_text(native, encoding="utf-8")
+          Path("verify.ps1").write_text(
+              run_block("Verify the native Lua packet and authenticated dispatch"), encoding="utf-8",
+          )
+          '@ | Set-Content -LiteralPath prepare-stability.py -Encoding utf8
+
+          python ./prepare-stability.py
+
+      - name: Build Win32 launcher and run the existing codec tests
+        run: ./build-launcher.ps1
+
+      - name: Build Win32 Lua bridge and lifecycle fixture
+        run: ./build-native.ps1
+
+      - name: Verify that one clock call completes authenticated startup
+        run: ./verify.ps1
+
+      - name: Verify that startup failure leaves the child running
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+
+          $hash = (Get-FileHash -LiteralPath 'fixture/fixture.exe' -Algorithm SHA256).Hash
+          $env:THOR_FIXTURE_NO_CLOCK = '1'
+          try {
+            $output = & ./dist/thor-startup.exe fixture fixture $hash 2>&1
+            $code = $LASTEXITCODE
+          }
+          finally {
+            Remove-Item Env:THOR_FIXTURE_NO_CLOCK
+          }
+
+          $output | ForEach-Object { Write-Host $_ }
+          $log = $output -join "`n"
+          if ($code -ne 1 -or $log -notmatch 'timed out waiting for the in-game Lua sample') {
+            throw 'The launcher failed to report the missing Lua sample.'
+          }
+          if ($log -match 'Thor acknowledged authenticated startup') {
+            throw 'The launcher acknowledged startup without a Lua sample.'
+          }
+          if (!(Test-Path -LiteralPath 'fixture/fixture-survived' -PathType Leaf)) {
+            throw 'The fixture did not survive the launcher timeout.'
+          }
+          $after = (Get-FileHash -LiteralPath 'fixture/fixture.exe' -Algorithm SHA256).Hash
+          if ($after -ne $hash -or (Test-Path fixture/thor-gta.exe) -or (Test-Path fixture/thor.dll)) {
+            throw 'The launcher failed to preserve or clean the fixture directory.'
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Thor-Gameplay-Stability-win32
+          path: gameplay-reference/tools/thor-gameplay/dist/
+          if-no-files-found: error
