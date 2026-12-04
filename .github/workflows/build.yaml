@@ -4,16 +4,19 @@ on:
   pull_request:
     branches:
       - release/1.6.0
+      - thor/1.6.0
   push:
     branches:
       - release/1.6.0
+      - thor/1.6.0
   workflow_dispatch:
 
 jobs:
   windows:
     strategy:
       matrix:
-        platform: [win32, x64, arm64]
+        # The Thor branch uses the Win32 Release baseline.
+        platform: ${{ fromJSON((github.ref == 'refs/heads/thor/1.6.0' || github.base_ref == 'thor/1.6.0') && '["win32"]' || '["win32","x64","arm64"]') }}
     name: windows-${{ matrix.platform }}
     runs-on: windows-2022
     steps:
@@ -58,12 +61,30 @@ jobs:
       - name: Create build artifacts
         run: utils\premake5 compose_files
 
+      - name: Verify Win32 client and server binaries
+        if: matrix.platform == 'win32'
+        shell: pwsh
+        run: |
+          $binaries = @(
+            'InstallFiles/Multi Theft Auto.exe'
+            'InstallFiles/mta/core.dll'
+            'InstallFiles/server/MTA Server.exe'
+            'InstallFiles/server/core.dll'
+          )
+          foreach ($binary in $binaries) {
+            if (!(Test-Path -LiteralPath $binary -PathType Leaf) -or (Get-Item -LiteralPath $binary).Length -eq 0) {
+              throw "Expected build output missing or empty: $binary"
+            }
+          }
+
       - uses: actions/upload-artifact@v4
         with:
           name: InstallFiles-${{ matrix.platform }}
           path: InstallFiles/
+          if-no-files-found: error
 
   macOS:
+    if: github.ref != 'refs/heads/thor/1.6.0' && github.base_ref != 'thor/1.6.0'
     name: macOS
     runs-on: macOS-13
     steps:
@@ -80,6 +101,7 @@ jobs:
         run: ./linux-build.sh --os=macosx
 
   linux:
+    if: github.ref != 'refs/heads/thor/1.6.0' && github.base_ref != 'thor/1.6.0'
     strategy:
       matrix:
         architecture: [x64, arm64]
