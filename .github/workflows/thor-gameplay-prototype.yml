@@ -186,7 +186,8 @@ jobs:
                   "if pid <= 0 or tick < 0 then return -1 end\n"
                   "return tick % 65536\n";
               const DWORD pid = GetCurrentProcessId();
-              lua_State* vm = luaL_newstate();
+              /* Standalone VM: no CLuaMain owner or MTA Lua bindings. */
+              lua_State* vm = luaL_newstate(NULL);
               lua_Number value;
               unsigned int tick;
               (void)unused;
@@ -331,9 +332,9 @@ jobs:
           ) | ForEach-Object { Join-Path $luaDir $_ }
 
           New-Item -ItemType Directory -Path fixture | Out-Null
-          cl.exe /nologo /LD /MT /TC "/I$luaDir" bridge.c @luaFiles winmm.lib `
-              /link /MACHINE:X86 /DEF:thor.def /OUT:dist/thor.dll /IMPLIB:thor.lib
-          cl.exe /nologo /MT /TC fixture.c winmm.lib /link /MACHINE:X86 /OUT:fixture/fixture.exe
+          cl.exe /nologo /LD /MT /TC "/I$luaDir" bridge.c @luaFiles `
+              /link winmm.lib /MACHINE:X86 /DEF:thor.def /OUT:dist/thor.dll /IMPLIB:thor.lib
+          cl.exe /nologo /MT /TC fixture.c /link winmm.lib /MACHINE:X86 /OUT:fixture/fixture.exe
 
       - name: Verify the native Lua packet and authenticated dispatch
         run: |
