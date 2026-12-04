@@ -1,0 +1,201 @@
+name: Thor Game Startup Prototype
+
+on:
+  push:
+    branches:
+      - thor/1.6.0
+    paths:
+      - '.github/workflows/thor-game-startup.yml'
+      - 'tools/thor-game-startup/**'
+
+permissions:
+  contents: read
+
+jobs:
+  win32:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: tools/thor-game-startup
+    env:
+      GOOS: windows
+      GOARCH: '386'
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+      GOPROXY: https://proxy.golang.org
+      GOSUMDB: sum.golang.org
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/thor-game-startup
+          persist-credentials: false
+
+      - name: Fetch verified Gate 1 source
+        uses: actions/checkout@v4
+        with:
+          ref: ac9a37ff4a1d642ddc01b5ab4297c4d487efc979
+          path: gate1-reference
+          sparse-checkout: tools/thor-gate1
+          persist-credentials: false
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Build Thor launcher
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          go mod init example.invalid/mta-thor/game-startup
+          go get github.com/quic-go/quic-go@v0.66.0
+          go mod verify
+
+          $gate1 = Join-Path $env:GITHUB_WORKSPACE 'gate1-reference/tools/thor-gate1/main.go'
+          $source = Get-Content -LiteralPath $gate1 -Raw
+          $entry = '(?m)^func main\(\) \{'
+          if ([regex]::Matches($source, $entry).Count -ne 1) {
+            throw 'Unexpected Gate 1 entry point.'
+          }
+          Set-Content -LiteralPath gate1.go -Value ($source -replace $entry, 'func gate1Main() {') -Encoding utf8 -NoNewline
+
+          New-Item -ItemType Directory -Path dist/licenses -Force | Out-Null
+          go build -mod=readonly -trimpath -o dist/thor-startup.exe main.go gate1.go
+          $metadata = (go version -m dist/thor-startup.exe) -join "`n"
+          if ($metadata -notmatch 'GOOS=windows' -or $metadata -notmatch 'GOARCH=386') {
+            throw 'Expected a Windows x86 launcher.'
+          }
+
+          $goRoot = go env GOROOT
+          Copy-Item -LiteralPath (Join-Path $goRoot 'LICENSE') -Destination dist/licenses/go-LICENSE
+          $modules = go list -deps -f '{{with .Module}}{{.Path}}|{{.Dir}}{{end}}' main.go gate1.go |
+              Where-Object { $_ -and $_ -notlike 'example.invalid/*' } |
+              Sort-Object -Unique
+          foreach ($module in $modules) {
+            $name, $directory = $module -split '\|', 2
+            foreach ($file in (Get-ChildItem -LiteralPath $directory -File)) {
+              if ($file.Name -match '^(LICENSE|COPYING|NOTICE|PATENTS)') {
+                $destination = ($name -replace '[^a-zA-Z0-9._-]', '_') + '-' + $file.Name
+                Copy-Item -LiteralPath $file.FullName -Destination (Join-Path 'dist/licenses' $destination)
+              }
+            }
+          }
+
+      - name: Build native Win32 bridge and import fixture
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -version '[17.0,18.0)' `
+              -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio 2022 x86 tools are required.' }
+          & (Join-Path $vs 'Common7/Tools/Launch-VsDevShell.ps1') -Arch x86 -HostArch amd64 -SkipAutomaticLocation
+
+          @'
+          #include <windows.h>
+          #include <mmsystem.h>
+
+          static HANDLE readyEvent;
+          static HANDLE ackEvent;
+
+          static HANDLE OpenStage(const wchar_t* prefix, const wchar_t* stage, DWORD access)
+          {
+              wchar_t name[128];
+              lstrcpyW(name, prefix);
+              lstrcatW(name, stage);
+              return OpenEventW(access, FALSE, name);
+          }
+
+          BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID reserved)
+          {
+              if (reason == DLL_PROCESS_ATTACH)
+              {
+                  wchar_t prefix[96];
+                  const DWORD length = GetEnvironmentVariableW(L"THOR_BOOTSTRAP_EVENT", prefix, ARRAYSIZE(prefix));
+                  if (!length || length >= ARRAYSIZE(prefix))
+                      return FALSE;
+
+                  HANDLE mapped = OpenStage(prefix, L".Mapped", EVENT_MODIFY_STATE);
+                  readyEvent = OpenStage(prefix, L".Ready", SYNCHRONIZE);
+                  ackEvent = OpenStage(prefix, L".Ack", EVENT_MODIFY_STATE);
+                  const BOOL attached = mapped && readyEvent && ackEvent && SetEvent(mapped);
+                  if (mapped)
+                      CloseHandle(mapped);
+                  return attached;
+              }
+              if (reason == DLL_PROCESS_DETACH && !reserved)
+              {
+                  if (readyEvent)
+                      CloseHandle(readyEvent);
+                  if (ackEvent)
+                      CloseHandle(ackEvent);
+              }
+              return TRUE;
+          }
+
+          extern "C" DWORD WINAPI ThorClock()
+          {
+              if (WaitForSingleObject(readyEvent, 0) == WAIT_OBJECT_0)
+                  SetEvent(ackEvent);
+              return timeGetTime();
+          }
+          '@ | Set-Content -LiteralPath bridge.cpp -Encoding ascii
+
+          @'
+          EXPORTS
+              timeBeginPeriod=winmm.timeBeginPeriod
+              timeEndPeriod=winmm.timeEndPeriod
+              timeGetDevCaps=winmm.timeGetDevCaps
+              timeGetTime=_ThorClock@0
+          '@ | Set-Content -LiteralPath thor.def -Encoding ascii
+
+          @'
+          #include <windows.h>
+          #include <mmsystem.h>
+
+          int main()
+          {
+              const ULONGLONG until = GetTickCount64() + 12000;
+              volatile DWORD ticks = 0;
+              while (GetTickCount64() < until)
+              {
+                  ticks = timeGetTime();
+                  Sleep(10);
+              }
+              return 0;
+          }
+          '@ | Set-Content -LiteralPath fixture.cpp -Encoding ascii
+
+          New-Item -ItemType Directory -Path fixture | Out-Null
+          cl.exe /nologo /LD /MT bridge.cpp winmm.lib /link /MACHINE:X86 /DEF:thor.def /OUT:dist/thor.dll /IMPLIB:thor.lib
+          cl.exe /nologo /MT fixture.cpp winmm.lib /link /MACHINE:X86 /OUT:fixture/fixture.exe
+
+      - name: Verify the native import and authenticated startup
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $original = (Get-FileHash -LiteralPath 'fixture/fixture.exe' -Algorithm SHA256).Hash
+          & ./dist/thor-startup.exe fixture fixture $original
+          $after = (Get-FileHash -LiteralPath 'fixture/fixture.exe' -Algorithm SHA256).Hash
+          if ($original -ne $after -or (Test-Path fixture/thor-gta.exe) -or (Test-Path fixture/thor.dll)) {
+            throw 'The launcher failed to preserve or clean the fixture directory.'
+          }
+
+          $exe = (Resolve-Path -LiteralPath 'dist/thor-startup.exe').Path
+          $badHash = Start-Process -FilePath $exe -WorkingDirectory $PWD.Path `
+              -ArgumentList @('fixture', 'fixture', ('0' * 64)) -Wait -PassThru -NoNewWindow
+          if ($badHash.ExitCode -ne 1 -or (Test-Path fixture/thor-gta.exe) -or (Test-Path fixture/thor.dll)) {
+            throw 'The launcher did not reject the wrong executable digest cleanly.'
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Thor-Game-Startup-win32
+          path: tools/thor-game-startup/dist/
+          if-no-files-found: error
