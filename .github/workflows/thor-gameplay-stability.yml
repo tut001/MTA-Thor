@@ -249,33 +249,57 @@ jobs:
       - name: Verify that startup failure leaves the child running
         run: |
           $ErrorActionPreference = 'Stop'
-          $PSNativeCommandUseErrorActionPreference = $false
 
-          $hash = (Get-FileHash -LiteralPath 'fixture/fixture.exe' -Algorithm SHA256).Hash
+          $fixture = 'fixture/fixture.exe'
+          $marker = 'fixture/fixture-survived'
+          $staged = @('fixture/thor-gta.exe', 'fixture/thor.dll')
+          foreach ($path in (@($marker) + $staged)) {
+            if (Test-Path -LiteralPath $path) {
+              throw "Unexpected file before survival test: $path"
+            }
+          }
+          $hash = (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash
+          $exe = (Resolve-Path -LiteralPath 'dist/thor-startup.exe').Path
+          $stdout = Join-Path $PWD.Path 'survival.stdout'
+          $stderr = Join-Path $PWD.Path 'survival.stderr'
+
           $env:THOR_FIXTURE_NO_CLOCK = '1'
           try {
-            $output = & ./dist/thor-startup.exe fixture fixture $hash 2>&1
-            $code = $LASTEXITCODE
+            # Collect the expected failure as a process result. A direct native
+            # invocation leaves its exit code in the Actions shell's LASTEXITCODE.
+            $process = Start-Process -FilePath $exe -WorkingDirectory $PWD.Path `
+                -ArgumentList @('fixture', 'fixture', $hash) `
+                -RedirectStandardOutput $stdout -RedirectStandardError $stderr `
+                -NoNewWindow -Wait -PassThru
           }
           finally {
             Remove-Item Env:THOR_FIXTURE_NO_CLOCK
           }
 
-          $output | ForEach-Object { Write-Host $_ }
-          $log = $output -join "`n"
-          if ($code -ne 1 -or $log -notmatch 'timed out waiting for the in-game Lua sample') {
-            throw 'The launcher failed to report the missing Lua sample.'
+          $outText = Get-Content -LiteralPath $stdout -Raw
+          $errText = Get-Content -LiteralPath $stderr -Raw
+          $log = "$outText`n$errText"
+          Write-Host $log
+
+          if ($process.ExitCode -ne 1 -or $errText -notmatch 'timed out waiting for the in-game Lua sample') {
+            throw "Expected the missing-sample timeout and exit code 1. Launcher exit code: $($process.ExitCode)."
           }
           if ($log -match 'Thor acknowledged authenticated startup') {
             throw 'The launcher acknowledged startup without a Lua sample.'
           }
-          if (!(Test-Path -LiteralPath 'fixture/fixture-survived' -PathType Leaf)) {
+          if (!(Test-Path -LiteralPath $marker -PathType Leaf)) {
             throw 'The fixture did not survive the launcher timeout.'
           }
-          $after = (Get-FileHash -LiteralPath 'fixture/fixture.exe' -Algorithm SHA256).Hash
-          if ($after -ne $hash -or (Test-Path fixture/thor-gta.exe) -or (Test-Path fixture/thor.dll)) {
-            throw 'The launcher failed to preserve or clean the fixture directory.'
+          if ((Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash -ne $hash) {
+            throw 'The original fixture executable changed.'
           }
+          foreach ($path in $staged) {
+            if (Test-Path -LiteralPath $path) {
+              throw "The launcher left a staged file behind: $path"
+            }
+          }
+
+          Write-Host 'PASS: expected launcher failure, fresh child survival marker, unchanged fixture, and staging cleanup.'
 
       - uses: actions/upload-artifact@v4
         with:
