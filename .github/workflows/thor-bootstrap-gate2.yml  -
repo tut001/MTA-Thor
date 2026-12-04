@@ -1,0 +1,113 @@
+name: Thor Bootstrap Gate 2
+
+on:
+  push:
+    branches:
+      - thor/1.6.0
+    paths:
+      - '.github/workflows/thor-bootstrap-gate2.yml'
+      - 'tools/thor-gate2/**'
+
+permissions:
+  contents: read
+
+jobs:
+  bootstrap-win32:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: tools/thor-gate2
+    env:
+      GOOS: windows
+      GOARCH: '386'
+      CGO_ENABLED: '0'
+      GOTOOLCHAIN: local
+      GOPROXY: https://proxy.golang.org
+      GOSUMDB: sum.golang.org
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/thor-gate2
+
+      - name: Fetch the verified Gate 1 source
+        uses: actions/checkout@v4
+        with:
+          ref: ac9a37ff4a1d642ddc01b5ab4297c4d487efc979
+          path: gate1-reference
+          sparse-checkout: tools/thor-gate1
+          persist-credentials: false
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Build Win32 bootstrap and Thor server
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          go mod init example.invalid/mta-thor/gate2
+          go get github.com/quic-go/quic-go@v0.66.0
+          go mod verify
+
+          $gate1 = Join-Path $env:GITHUB_WORKSPACE 'gate1-reference/tools/thor-gate1/main.go'
+          Copy-Item -LiteralPath $gate1 -Destination gate1.go
+          New-Item -ItemType Directory -Path dist/licenses -Force | Out-Null
+          go build -mod=readonly -trimpath -ldflags '-X main.role=server' -o dist/thor-bootstrap-server.exe gate1.go
+
+          $source = Get-Content -LiteralPath gate1.go -Raw
+          $entry = '(?m)^func main\(\) \{'
+          if ([regex]::Matches($source, $entry).Count -ne 1) {
+            throw 'The verified Gate 1 source has an unexpected entry point.'
+          }
+          Set-Content -LiteralPath gate1.go -Value ($source -replace $entry, 'func gate1Main() {') -Encoding utf8 -NoNewline
+          go build -mod=readonly -trimpath -o dist/thor-bootstrap.exe bootstrap.go gate1.go
+
+          foreach ($exe in (Get-ChildItem -LiteralPath dist -Filter '*.exe')) {
+            $metadata = (go version -m $exe.FullName) -join "`n"
+            if ($metadata -notmatch 'GOOS=windows' -or $metadata -notmatch 'GOARCH=386') {
+              throw "Expected a Windows x86 executable: $($exe.Name)"
+            }
+          }
+          $goRoot = go env GOROOT
+          Copy-Item -LiteralPath (Join-Path $goRoot 'LICENSE') -Destination dist/licenses/go-LICENSE
+          $modules = go list -deps -f '{{with .Module}}{{.Path}}|{{.Dir}}{{end}}' bootstrap.go gate1.go |
+              Where-Object { $_ -and $_ -notlike 'example.invalid/*' } |
+              Sort-Object -Unique
+          foreach ($module in $modules) {
+            $name, $directory = $module -split '\|', 2
+            foreach ($file in (Get-ChildItem -LiteralPath $directory -File)) {
+              if ($file.Name -match '^(LICENSE|COPYING|NOTICE|PATENTS)') {
+                $destination = ($name -replace '[^a-zA-Z0-9._-]', '_') + '-' + $file.Name
+                Copy-Item -LiteralPath $file.FullName -Destination (Join-Path 'dist/licenses' $destination)
+              }
+            }
+          }
+
+      - name: Test independent startup and failure handling
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          & ./dist/thor-bootstrap.exe smoke
+
+          New-Item -ItemType Directory -Path invalid-game | Out-Null
+          $exe = (Resolve-Path -LiteralPath 'dist/thor-bootstrap.exe').Path
+          $probe = Start-Process -FilePath $exe -WorkingDirectory $PWD.Path `
+              -ArgumentList @('inspect-game', 'invalid-game') -Wait -PassThru -NoNewWindow
+          if ($probe.ExitCode -ne 1) {
+            throw 'The GTA probe should reject an empty directory.'
+          }
+          $launch = Start-Process -FilePath $exe -WorkingDirectory $PWD.Path `
+              -ArgumentList 'launch-game' -Wait -PassThru -NoNewWindow
+          if ($launch.ExitCode -ne 1) {
+            throw 'Unimplemented game launch must fail explicitly.'
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Thor-Bootstrap-Gate2-win32
+          path: tools/thor-gate2/dist/
+          if-no-files-found: error
