@@ -38,25 +38,42 @@ jobs:
         run: Expand-Archive -Path utils/DXFiles.zip -DestinationPath utils/DXFiles
         shell: powershell
 
-      - name: Restore vs2022
-        run: |
-          git fetch origin 6ccea706e4b49f6bdb013b554cd8ac5bf4ed8a6c
-          git checkout 6ccea706e4b49f6bdb013b554cd8ac5bf4ed8a6c -- README.md
-          git revert 6ccea706e4b49f6bdb013b554cd8ac5bf4ed8a6c --no-commit
-        shell: bash
-
       - name: Install CEF
         run: utils\premake5 install_cef
 
       - name: Install data files
         run: utils\premake5 install_data
 
-      - name: Run Build
-        run: win-build.bat release ${{ matrix.platform }}
-        shell: cmd
+      - name: Install Unifont and Discord RPC
+        shell: pwsh
+        run: |
+          foreach ($action in 'install_unifont', 'install_discord') {
+            & .\utils\premake5.exe $action
+            if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+            }
+          }
+
+      - name: Generate Visual Studio 2022 solution
+        shell: pwsh
         env:
-          DXSDK_DIR: './utils/DXFiles/'
           CI: 'true'
+        run: |
+          $env:DXSDK_DIR = (Resolve-Path -LiteralPath 'utils/DXFiles').Path
+          & .\utils\premake5.exe vs2022
+
+      - name: Build Windows Release
+        shell: pwsh
+        env:
+          BUILD_PLATFORM: ${{ matrix.platform }}
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $msbuild = & $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.Component.MSBuild -find 'MSBuild\Current\Bin\MSBuild.exe'
+          if ($LASTEXITCODE -ne 0 -or -not $msbuild) {
+            throw 'MSBuild for Visual Studio 2022 was not found on the runner.'
+          }
+
+          & $msbuild 'Build/MTASA.sln' '-property:Configuration=Release' "-property:Platform=$env:BUILD_PLATFORM" '-maxCpuCount'
 
       - name: Create build artifacts
         run: utils\premake5 compose_files
