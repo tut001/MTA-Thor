@@ -62,6 +62,11 @@ jobs:
           $env:DXSDK_DIR = (Resolve-Path -LiteralPath 'utils/DXFiles').Path
           & .\utils\premake5.exe vs2022
 
+      - name: Prepare Thor loader service checks
+        if: matrix.platform == 'win32' && (github.ref == 'refs/heads/thor/1.6.0' || github.base_ref == 'thor/1.6.0')
+        shell: pwsh
+        run: ./utils/package-win32.ps1 -PrepareLoader
+
       - name: Build Windows Release
         shell: pwsh
         env:
