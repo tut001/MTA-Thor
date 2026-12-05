@@ -2,7 +2,7 @@ from pathlib import Path
 import xml.etree.ElementTree as ET
 
 
-def edit(path, replacements):
+def edit(path, replacements, *, clean_lf=False):
     path = Path(path)
     original = path.read_bytes()
     source = original.decode("utf-8-sig").replace("\r\n", "\n")
@@ -14,7 +14,9 @@ def edit(path, replacements):
             )
         source = source.replace(old, new)
 
-    if b"\r\n" in original:
+    if clean_lf:
+        source = "\n".join(line.rstrip(" \t") for line in source.split("\n"))
+    elif b"\r\n" in original:
         source = source.replace("\n", "\r\n")
     encoding = "utf-8-sig" if original.startswith(b"\xef\xbb\xbf") else "utf-8"
     path.write_bytes(source.encode(encoding))
@@ -67,7 +69,7 @@ edit("Server/mods/deathmatch/mtaserver.conf", [
     ("<httpport>22005</httpport>", "<httpport>22105</httpport>", 1),
     ("<ase>1</ase>", "<ase>0</ase>", 1),
     ("<donotbroadcastlan>0</donotbroadcastlan>", "<donotbroadcastlan>1</donotbroadcastlan>", 1),
-])
+], clean_lf=True)
 
 # Preserve original copyright, service installation, and payload validation.
 # The separate product must not register the official URL handler.
