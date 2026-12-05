@@ -1,0 +1,196 @@
+name: Thor Release Qualification
+
+on:
+  push:
+    branches:
+      - thor/1.6.0
+    paths:
+      - '.github/workflows/thor-release-qualification.yml'
+      - 'tools/thor-release/**'
+
+permissions:
+  contents: read
+
+jobs:
+  qualify-win32:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: thor-baseline
+
+    steps:
+      - name: Fetch the Thor identity source
+        uses: actions/checkout@v4
+        with:
+          path: thor-source
+          sparse-checkout: tools/thor-release
+          persist-credentials: false
+
+      - name: Fetch the known-good Win32 baseline
+        uses: actions/checkout@v4
+        with:
+          ref: 5f8020a7791113710ed1179d7bc9a13e929aa64d
+          path: thor-baseline
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Apply Thor identity and save the source diff
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $prepare = Join-Path $env:GITHUB_WORKSPACE 'thor-source/tools/thor-release/prepare.py'
+          python $prepare
+          New-Item -ItemType Directory -Path release-audit | Out-Null
+          git diff --check
+          git diff --no-ext-diff --output=release-audit/thor-identity.patch
+          Copy-Item -LiteralPath 'Server/mods/deathmatch/mtaserver.conf' -Destination release-audit
+          Copy-Item -LiteralPath LICENSE -Destination release-audit
+
+      - uses: actions/cache@v4
+        id: cache-dxfiles
+        with:
+          path: thor-baseline/utils/DXFiles
+          key: thor-qualification-dxfiles-0001
+
+      - name: Download and extract DirectX SDK files
+        if: steps.cache-dxfiles.outputs.cache-hit != 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest https://mirror-cdn.multitheftauto.com/bdata/DXFiles.zip -OutFile utils/DXFiles.zip
+          Expand-Archive -Path utils/DXFiles.zip -DestinationPath utils/DXFiles
+
+      - name: Install baseline build dependencies
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          foreach ($action in 'install_cef', 'install_data', 'install_unifont', 'install_discord') {
+            & .\utils\premake5.exe $action
+          }
+
+      - name: Generate the Visual Studio solution
+        env:
+          CI: 'true'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:DXSDK_DIR = (Resolve-Path -LiteralPath 'utils/DXFiles').Path
+          & .\utils\premake5.exe vs2022
+
+      - name: Prepare the known-good loader service integration
+        run: ./utils/package-win32.ps1 -PrepareLoader
+
+      - name: Compile the baseline Release Win32 targets
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $msbuild = & $vswhere -latest -products '*' -version '[17.0,18.0)' `
+              -requires Microsoft.Component.MSBuild -find 'MSBuild\Current\Bin\MSBuild.exe'
+          if (!$msbuild) {
+            throw 'MSBuild for Visual Studio 2022 was not found.'
+          }
+
+          & $msbuild 'Build/MTASA.sln' '-property:Configuration=Release' `
+              '-property:Platform=Win32' '-maxCpuCount'
+
+      - name: Compose client and server files and build the installer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          & .\utils\premake5.exe compose_files
+          ./utils/package-win32.ps1
+
+      - name: Verify the installer and record the qualification results
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $installer = 'Packages/mtasa-thor-1.6.0-win32-setup.exe'
+          $hashedFiles = @(
+            $installer
+            'InstallFiles/Multi Theft Auto.exe'
+            'InstallFiles/mta/netc.dll'
+            'InstallFiles/server/net.dll'
+          )
+          $hashes = foreach ($path in $hashedFiles) {
+            if (!(Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -eq 0) {
+              throw "Expected qualification output: $path"
+            }
+            $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+            "$hash  $path"
+          }
+          $hashes | Set-Content -LiteralPath 'release-audit/SHA256SUMS.txt' -Encoding utf8
+
+          $clientVersion = (Get-Item -LiteralPath 'InstallFiles/Multi Theft Auto.exe').VersionInfo
+          $installerVersion = (Get-Item -LiteralPath $installer).VersionInfo
+          if ($clientVersion.ProductName -ne 'MTA Thor' -or $installerVersion.ProductName -ne 'MTA Thor') {
+            throw 'Client or installer product metadata is incorrect.'
+          }
+
+          $sevenZip = Join-Path $env:ProgramFiles '7-Zip/7z.exe'
+          $listing = & $sevenZip l -slt $installer
+          $normalized = ($listing -join "`n").Replace('\', '/')
+          foreach ($path in @(
+              'Multi Theft Auto.exe'
+              'MTA/loader.dll'
+              'MTA/netc.dll'
+              'mods/deathmatch/client.dll'
+              'mods/deathmatch/lua5.1c.dll'
+              'server/MTA Server.exe'
+              'server/net.dll'
+              'server/mods/deathmatch/mtaserver.conf'
+          )) {
+            if ($normalized -notmatch "(?mi)^Path = $([regex]::Escape($path))\r?$") {
+              throw "The installer is missing $path."
+            }
+          }
+          $listing | Set-Content -LiteralPath 'release-audit/installer-files.txt' -Encoding utf8
+
+          @'
+          # MTA Thor qualification build
+
+          Baseline: 5f8020a7791113710ed1179d7bc9a13e929aa64d
+          Configuration: existing Win32 Release baseline with Thor identity changes.
+
+          Test with a clean Windows VM and GTA San Andreas. Use the Thor server
+          configuration and connect directly to 127.0.0.1:22103. Its resource
+          download port is 22105. The profile does not advertise via ASE or LAN.
+
+          For authorized customization, install a resource under
+          server/mods/deathmatch/resources, include meta.xml, and start it from
+          the server console. Review requestable rights and grant only the rights
+          it needs in the server ACL. Server password and account settings remain
+          available in the standard server configuration. The build leaves
+          anti-cheat and resource integrity settings intact.
+
+          The official application update service is still present in this build.
+          Side-by-side setup, upgrade and uninstall require further validation
+          of shared GTA settings, process detection and the network service.
+          The public fork configuration and proprietary redistribution terms
+          are separate from this report.
+          '@ | Set-Content -LiteralPath 'release-audit/README.md' -Encoding utf8
+
+          'Win32 client and server payload, installer identity, and installer members verified.' |
+              Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: Publish the qualification report
+        uses: actions/upload-artifact@v4
+        with:
+          name: Thor-Release-Qualification-Report
+          path: thor-baseline/release-audit/
+          if-no-files-found: error
+
+      - name: Retain the installer for private qualification
+        if: ${{ github.event.repository.private }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Thor-Private-Qualification-Win32
+          path: thor-baseline/Packages/mtasa-thor-1.6.0-win32-setup.exe
+          if-no-files-found: error
